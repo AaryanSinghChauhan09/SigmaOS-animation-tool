@@ -1,20 +1,17 @@
-//! SigmaOS-animation-tool — CLI over the persistent animation store.
+//! SigmaOS-animation-tool CLI.
 //!
-//! Commands:
-//!   animation add <id> <name> [kind] [detail]
-//!   animation list
-//!   event add <id> <subject> [detail] [timestamp]
-//!   event list
-//!   stats
+//!   anim-tool list                 Show animation settings + reduced-motion
+//!   anim-tool get SETTING          Show one setting (on|off|n/a)
+//!   anim-tool set SETTING on|off   Toggle a setting
+//!   anim-tool all on|off           Toggle all managed settings
+//!   anim-tool settings             List managed settings
 //!
-//! Store location: `--store PATH`, `$SIGMAOS_ANIMATION_TOOL_STORE`, else
-//! `$XDG_STATE_HOME/sigmaos/animation-tool.db`.
+//! SETTING may be "schema key", label, or unique bare key.
+//! Env: SIGMAOS_GSETTINGS, SIGMAOS_XDG_CONFIG_HOME.
 
-use std::path::PathBuf;
 use std::process::ExitCode;
-use std::time::{SystemTime, UNIX_EPOCH};
 
-use animation_tool::{Animation, AnimationTool, Event};
+use animation_tool::{find_setting, get, prefers_reduced_motion, set, set_all, snapshot, SETTINGS};
 
 fn fail(msg: impl std::fmt::Display) -> ExitCode {
     eprintln!("sigmaos-animation-tool: {msg}");
@@ -23,142 +20,116 @@ fn fail(msg: impl std::fmt::Display) -> ExitCode {
 
 fn usage() -> ! {
     eprintln!(
-        "usage: sigmaos-animation-tool [--store PATH] <command>\n\
+        "usage: sigmaos-animation-tool <command>\n\
          \n\
          commands:\n\
-         \x20 animation add <id> <name> [kind] [detail]\n\
-         \x20 animation list\n\
-         \x20 event add <id> <subject> [detail] [timestamp]\n\
-         \x20 event list\n\
-         \x20 stats"
+         \x20 list\n\
+         \x20 get SETTING\n\
+         \x20 set SETTING on|off\n\
+         \x20 all on|off\n\
+         \x20 settings"
     );
     std::process::exit(2);
 }
 
-fn store_path(args: &[String]) -> Result<(PathBuf, Vec<String>), ExitCode> {
-    let mut path = std::env::var("SIGMAOS_ANIMATION_TOOL_STORE")
-        .map(PathBuf::from)
-        .ok()
-        .or_else(|| {
-            std::env::var("XDG_STATE_HOME")
-                .ok()
-                .map(|d| PathBuf::from(d).join("sigmaos/animation-tool.db"))
-        })
-        .or_else(|| {
-            std::env::var("HOME")
-                .ok()
-                .map(|h| PathBuf::from(h).join(".local/state/sigmaos/animation-tool.db"))
-        })
-        .unwrap_or_else(|| PathBuf::from("animation-tool.db"));
-    let mut rest = Vec::new();
-    let mut it = args.iter();
-    while let Some(a) = it.next() {
-        if a == "--store" {
-            match it.next() {
-                Some(p) => path = PathBuf::from(p),
-                None => return Err(fail("--store requires a path")),
-            }
-        } else {
-            rest.push(a.clone());
-        }
+fn bool_arg(s: &str) -> Result<bool, String> {
+    match s {
+        "on" | "true" | "1" | "yes" | "enable" => Ok(true),
+        "off" | "false" | "0" | "no" | "disable" => Ok(false),
+        other => Err(format!("want on|off, got '{other}'")),
     }
-    Ok((path, rest))
-}
-
-fn now() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0)
 }
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    if args.iter().any(|a| a == "--help" || a == "-h") {
+    if args.is_empty() || args[0] == "-h" || args[0] == "--help" {
         usage();
     }
-    let (path, rest) = match store_path(&args) {
-        Ok(v) => v,
-        Err(code) => return code,
-    };
-    let mut store = match AnimationTool::load_from(&path) {
-        Ok(s) => s,
-        Err(e) => return fail(format!("cannot load {}: {e}", path.display())),
-    };
-    let (cmd, rest) = match rest.split_first() {
-        Some((c, sub)) => (c.as_str(), sub),
-        None => usage(),
-    };
-
-    let mut dirty = false;
-    match cmd {
-        "animation" => match rest.first().map(String::as_str) {
-            Some("add") => {
-                let (id, name) = match (rest.get(1), rest.get(2)) {
-                    (Some(i), Some(n)) => (i.clone(), n.clone()),
-                    _ => usage(),
-                };
-                let kind = rest.get(3).cloned().unwrap_or_else(|| "default".into());
-                let detail = rest.get(4).cloned().unwrap_or_default();
-                match store.add_animation(Animation {
-                    id,
-                    name,
-                    kind,
-                    detail,
-                }) {
-                    Ok(()) => dirty = true,
-                    Err(e) => return fail(e),
+    match args[0].as_str() {
+        "list" => {
+            match snapshot() {
+                Ok(rows) => {
+                    for (s, v) in rows {
+                        println!(
+                            "{}\t{}\t{}",
+                            s.label,
+                            if v { "on" } else { "off" },
+                            s.schema
+                        );
+                    }
                 }
+                Err(e) => return fail(e),
             }
-            Some("list") => {
-                for it in store.animations() {
-                    println!("{}\t{}\t{}\t{}", it.id, it.name, it.kind, it.detail);
+            match prefers_reduced_motion() {
+                Some(true) => println!("prefers-reduced-motion\ton"),
+                Some(false) => println!("prefers-reduced-motion\toff"),
+                None => println!("prefers-reduced-motion\tn/a"),
+            }
+            ExitCode::SUCCESS
+        }
+        "get" => {
+            let Some(name) = args.get(1) else { usage() };
+            let Some(s) = find_setting(name) else {
+                return fail(format_args!("unknown setting '{name}' (see 'settings')"));
+            };
+            match get(s) {
+                Ok(Some(v)) => {
+                    println!("{}", if v { "on" } else { "off" });
+                    ExitCode::SUCCESS
                 }
-            }
-            _ => usage(),
-        },
-        "event" => match rest.first().map(String::as_str) {
-            Some("add") => {
-                let (id, subject) = match (rest.get(1), rest.get(2)) {
-                    (Some(i), Some(s)) => (i.clone(), s.clone()),
-                    _ => usage(),
-                };
-                let detail = rest.get(3).cloned().unwrap_or_default();
-                let timestamp = match rest.get(4) {
-                    Some(t) => match t.parse::<u64>() {
-                        Ok(v) => v,
-                        Err(_) => return fail(format!("invalid timestamp: {t}")),
-                    },
-                    None => now(),
-                };
-                match store.add_event(Event {
-                    id,
-                    subject,
-                    detail,
-                    timestamp,
-                }) {
-                    Ok(()) => dirty = true,
-                    Err(e) => return fail(e),
+                Ok(None) => {
+                    println!("n/a");
+                    ExitCode::from(1)
                 }
+                Err(e) => fail(e),
             }
-            Some("list") => {
-                for e in store.events() {
-                    println!("{}\t{}\t{}\t{}", e.id, e.subject, e.timestamp, e.detail);
+        }
+        "set" => {
+            if args.len() < 3 {
+                usage();
+            }
+            // Setting name may contain spaces — split at last arg.
+            let name = args[1..args.len() - 1].join(" ");
+            let enabled = match bool_arg(&args[args.len() - 1]) {
+                Ok(v) => v,
+                Err(e) => return fail(e),
+            };
+            let Some(s) = find_setting(&name) else {
+                return fail(format_args!("unknown setting '{name}' (see 'settings')"));
+            };
+            match set(s, enabled) {
+                Ok(()) => {
+                    println!("{} = {}", s.label, if enabled { "on" } else { "off" });
+                    ExitCode::SUCCESS
                 }
+                Err(e) => fail(e),
             }
-            _ => usage(),
-        },
-        "stats" => {
-            println!("animations: {}", store.animation_count());
-            println!("events: {}", store.event_count());
+        }
+        "all" => {
+            let Some(v) = args.get(1).and_then(|a| bool_arg(a).ok()) else {
+                usage();
+            };
+            match set_all(v) {
+                Ok(failed) => {
+                    if failed.is_empty() {
+                        println!("all animations {}", if v { "enabled" } else { "disabled" });
+                        ExitCode::SUCCESS
+                    } else {
+                        for f in &failed {
+                            eprintln!("failed: {f}");
+                        }
+                        ExitCode::from(1)
+                    }
+                }
+                Err(e) => fail(e),
+            }
+        }
+        "settings" => {
+            for s in SETTINGS {
+                println!("{}\t{}", s.label, s.schema);
+            }
+            ExitCode::SUCCESS
         }
         _ => usage(),
     }
-
-    if dirty {
-        if let Err(e) = store.save_to(&path) {
-            return fail(format!("cannot save {}: {e}", path.display()));
-        }
-    }
-    ExitCode::SUCCESS
 }

@@ -1,240 +1,202 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
-//! SigmaOS-animation-tool: animation tool component model.
+//! SigmaOS-animation-tool: real desktop animation settings.
 //!
-//! Real implementation: animations, events, validation, deterministic storage.
-//! Replaces the placeholder stub.
+//! Reads/writes animation-related gsettings keys (GNOME
+//! `org.gnome.desktop.interface enable-animations`, GTK
+//! `gtk-enable-animations`, GNOME Shell overview-animation), plus
+//! reduced-motion detection via `org.gnome.desktop.interface
+//! enable-animations` and the XDG `prefers-reduced-motion` hint.
+//!
+//! Env overrides (tests):
+//!   SIGMAOS_GSETTINGS — gsettings binary
+//!   SIGMAOS_XDG_CONFIG_HOME — for prefers-reduced-motion lookup
 
-use std::collections::BTreeMap;
 use std::fmt;
+use std::path::PathBuf;
+use std::process::Command;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Animation {
-    pub id: String,
-    pub name: String,
-    pub kind: String,
-    pub detail: String,
+/// A managed animation setting (schema, key, kind).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AnimSetting {
+    pub schema: &'static str,
+    pub key: &'static str,
+    pub label: &'static str,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Event {
-    pub id: String,
-    pub subject: String,
-    pub detail: String,
-    pub timestamp: u64,
-}
+/// Settings we manage — boolean toggles across known schemas.
+pub const SETTINGS: &[AnimSetting] = &[
+    AnimSetting {
+        schema: "org.gnome.desktop.interface",
+        key: "enable-animations",
+        label: "GNOME desktop animations",
+    },
+    AnimSetting {
+        schema: "org.gnome.desktop.wm.preferences",
+        key: "enable-animations",
+        label: "Window manager animations",
+    },
+    AnimSetting {
+        schema: "org.gnome.shell",
+        key: "enable-animations",
+        label: "GNOME Shell animations",
+    },
+];
 
 #[derive(Debug)]
-pub enum AnimationToolError {
-    EmptyAnimationName,
-    DuplicateAnimation(String),
-    EmptyEventSubject,
+pub enum AnimError {
     Io(std::io::Error),
-    CorruptLine(usize),
+    Gsettings(String),
 }
 
-impl fmt::Display for AnimationToolError {
+impl fmt::Display for AnimError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::EmptyAnimationName => write!(f, "animation name must not be empty"),
-            Self::DuplicateAnimation(id) => write!(f, "duplicate animation {:?}", id),
-            Self::EmptyEventSubject => write!(f, "event subject must not be empty"),
-            Self::Io(e) => write!(f, "io error: {e}"),
-            Self::CorruptLine(n) => write!(f, "corrupt store line {n}"),
+            Self::Io(e) => write!(f, "{e}"),
+            Self::Gsettings(m) => write!(f, "gsettings: {m}"),
         }
     }
 }
 
-impl std::error::Error for AnimationToolError {}
+impl std::error::Error for AnimError {}
 
-pub struct AnimationTool {
-    pub name: String,
-    animations: BTreeMap<String, Animation>,
-    events: BTreeMap<String, Event>,
+impl From<std::io::Error> for AnimError {
+    fn from(e: std::io::Error) -> Self {
+        Self::Io(e)
+    }
 }
 
-impl AnimationTool {
-    pub fn new(name: impl Into<String>) -> Self {
-        Self {
-            name: name.into(),
-            animations: BTreeMap::new(),
-            events: BTreeMap::new(),
-        }
-    }
+fn gs_bin() -> String {
+    std::env::var("SIGMAOS_GSETTINGS").unwrap_or_else(|_| "gsettings".into())
+}
 
-    pub fn add_animation(&mut self, item: Animation) -> Result<(), AnimationToolError> {
-        if item.name.trim().is_empty() {
-            return Err(AnimationToolError::EmptyAnimationName);
-        }
-        let id = item.id.clone();
-        if self.animations.contains_key(&id) {
-            return Err(AnimationToolError::DuplicateAnimation(id.clone()));
-        }
-        self.animations.insert(id, item);
-        Ok(())
+fn run(args: &[&str]) -> Result<String, AnimError> {
+    let out = Command::new(gs_bin()).args(args).output()?;
+    if !out.status.success() {
+        return Err(AnimError::Gsettings(
+            String::from_utf8_lossy(&out.stderr).trim().to_string(),
+        ));
     }
+    Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
+}
 
-    pub fn animation_count(&self) -> usize {
-        self.animations.len()
+fn parse_bool(s: &str) -> Option<bool> {
+    match s.trim() {
+        "true" => Some(true),
+        "false" => Some(false),
+        _ => None,
     }
+}
 
-    pub fn get_animation(&self, id: &str) -> Option<&Animation> {
-        self.animations.get(id)
-    }
+/// Look up a managed setting by "schema key" or label.
+pub fn find_setting(name: &str) -> Option<&'static AnimSetting> {
+    SETTINGS
+        .iter()
+        .find(|s| format!("{} {}", s.schema, s.key) == name || s.label == name)
+        .or_else(|| {
+            // Allow bare key match when unambiguous.
+            let matches: Vec<_> = SETTINGS.iter().filter(|s| s.key == name).collect();
+            if matches.len() == 1 {
+                Some(matches[0])
+            } else {
+                None
+            }
+        })
+}
 
-    pub fn add_event(&mut self, event: Event) -> Result<(), AnimationToolError> {
-        if event.subject.trim().is_empty() {
-            return Err(AnimationToolError::EmptyEventSubject);
-        }
-        self.events.insert(event.id.clone(), event);
-        Ok(())
-    }
-
-    pub fn event_count(&self) -> usize {
-        self.events.len()
-    }
-
-    pub fn get_event(&self, id: &str) -> Option<&Event> {
-        self.events.get(id)
-    }
-    /// Iterate all items in deterministic (id-sorted) order.
-    pub fn animations(&self) -> impl Iterator<Item = &Animation> {
-        self.animations.values()
-    }
-
-    /// Iterate all events in deterministic (id-sorted) order.
-    pub fn events(&self) -> impl Iterator<Item = &Event> {
-        self.events.values()
-    }
-
-    /// Persist items and events to `path` in a tab-separated text format.
-    /// Field tabs/newlines are flattened to spaces on write.
-    pub fn save_to(&self, path: &std::path::Path) -> std::io::Result<()> {
-        let flat = |s: &str| s.replace(['\t', '\n', '\r'], " ");
-        let mut out = String::new();
-        for it in self.animations.values() {
-            out.push_str(&format!(
-                "M\t{}\t{}\t{}\t{}\n",
-                flat(&it.id),
-                flat(&it.name),
-                flat(&it.kind),
-                flat(&it.detail)
-            ));
-        }
-        for e in self.events.values() {
-            out.push_str(&format!(
-                "E\t{}\t{}\t{}\t{}\n",
-                flat(&e.id),
-                flat(&e.subject),
-                flat(&e.detail),
-                e.timestamp
-            ));
-        }
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        std::fs::write(path, out)
-    }
-
-    /// Load items and events previously written by `save_to`.
-    /// Missing files yield an empty store; malformed lines are rejected.
-    pub fn load_from(path: &std::path::Path) -> Result<Self, AnimationToolError> {
-        let mut store = Self::new("default");
-        let text = match std::fs::read_to_string(path) {
-            Ok(t) => t,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(store),
-            Err(e) => return Err(AnimationToolError::Io(e)),
-        };
-        for (lineno, line) in text.lines().enumerate() {
-            let bad = || AnimationToolError::CorruptLine(lineno + 1);
-            let fields: Vec<&str> = line.split('\t').collect();
-            match fields.as_slice() {
-                ["M", id, name, kind, detail] => {
-                    store
-                        .add_animation(Animation {
-                            id: (*id).into(),
-                            name: (*name).into(),
-                            kind: (*kind).into(),
-                            detail: (*detail).into(),
-                        })
-                        .map_err(|_| bad())?;
-                }
-                ["E", id, subject, detail, ts] => {
-                    let timestamp = ts.parse::<u64>().map_err(|_| bad())?;
-                    store
-                        .add_event(Event {
-                            id: (*id).into(),
-                            subject: (*subject).into(),
-                            detail: (*detail).into(),
-                            timestamp,
-                        })
-                        .map_err(|_| bad())?;
-                }
-                _ => return Err(bad()),
+/// Get a boolean setting; Ok(None) if the schema/key is unavailable.
+pub fn get(setting: &AnimSetting) -> Result<Option<bool>, AnimError> {
+    match run(&["get", setting.schema, setting.key]) {
+        Ok(raw) => Ok(parse_bool(&raw)),
+        Err(e) => {
+            // Missing schema/key → treat as unavailable, not fatal.
+            if e.to_string().contains("No such")
+                || e.to_string().contains("not installed")
+                || e.to_string().contains("No such schema")
+            {
+                Ok(None)
+            } else {
+                Err(e)
             }
         }
-        Ok(store)
     }
+}
+
+/// Set a boolean setting.
+pub fn set(setting: &AnimSetting, enabled: bool) -> Result<(), AnimError> {
+    run(&[
+        "set",
+        setting.schema,
+        setting.key,
+        if enabled { "true" } else { "false" },
+    ])?;
+    Ok(())
+}
+
+/// Snapshot of all managed settings (skips unavailable ones).
+pub fn snapshot() -> Result<Vec<(AnimSetting, bool)>, AnimError> {
+    let mut out = Vec::new();
+    for s in SETTINGS {
+        if let Some(v) = get(s)? {
+            out.push((*s, v));
+        }
+    }
+    Ok(out)
+}
+
+/// Read the freedesktop `prefers-reduced-motion` hint from
+/// `$XDG_CONFIG_HOME/gtk-3.0/settings.ini` or gtk-4.0 equivalent.
+/// Returns Some(true) if reduced motion is preferred.
+pub fn prefers_reduced_motion() -> Option<bool> {
+    let base = std::env::var_os("SIGMAOS_XDG_CONFIG_HOME")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))?;
+    for sub in ["gtk-4.0/settings.ini", "gtk-3.0/settings.ini"] {
+        let p = base.join(sub);
+        if let Ok(text) = std::fs::read_to_string(&p) {
+            for line in text.lines() {
+                let t = line.trim();
+                if let Some(v) = t.strip_prefix("gtk-enable-animations=") {
+                    return Some(v.trim() == "0" || v.trim().eq_ignore_ascii_case("false"));
+                }
+                if t.starts_with("gtk-enable-animations") {
+                    // [Settings] gtk-enable-animations = false (spaced)
+                    if let Some((_, v)) = t.split_once('=') {
+                        return Some(v.trim() == "0" || v.trim().eq_ignore_ascii_case("false"));
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Enable/disable ALL managed animation settings at once.
+pub fn set_all(enabled: bool) -> Result<Vec<String>, AnimError> {
+    let mut failed = Vec::new();
+    for s in SETTINGS {
+        if set(s, enabled).is_err() {
+            failed.push(format!("{} {}", s.schema, s.key));
+        }
+    }
+    Ok(failed)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn sample_animation(id: &str, name: &str) -> Animation {
-        Animation {
-            id: id.into(),
-            name: name.into(),
-            kind: "default".into(),
-            detail: String::new(),
-        }
+    #[test]
+    fn test_find_setting() {
+        let s = find_setting("org.gnome.desktop.interface enable-animations").unwrap();
+        assert_eq!(s.label, "GNOME desktop animations");
+        // bare key is ambiguous (3 settings share enable-animations)
+        assert!(find_setting("enable-animations").is_none());
+        assert!(find_setting("nope").is_none());
     }
 
     #[test]
-    fn test_create() {
-        let m = AnimationTool::new("AnimationTool");
-        assert_eq!(m.name, "AnimationTool");
-        assert_eq!(m.animation_count(), 0);
-        assert_eq!(m.event_count(), 0);
-    }
-
-    #[test]
-    fn test_add_animation() {
-        let mut m = AnimationTool::new("AnimationTool");
-        m.add_animation(sample_animation("a1", "Alpha")).unwrap();
-        assert_eq!(m.animation_count(), 1);
-        assert!(m.get_animation("a1").is_some());
-    }
-
-    #[test]
-    fn test_empty_name_rejected() {
-        let mut m = AnimationTool::new("AnimationTool");
-        assert!(m.add_animation(sample_animation("x", "   ")).is_err());
-    }
-
-    #[test]
-    fn test_duplicate_rejected() {
-        let mut m = AnimationTool::new("AnimationTool");
-        m.add_animation(sample_animation("x", "One")).unwrap();
-        assert!(m.add_animation(sample_animation("x", "Two")).is_err());
-    }
-
-    #[test]
-    fn test_event_validation() {
-        let mut m = AnimationTool::new("AnimationTool");
-        let bad = Event {
-            id: "e1".into(),
-            subject: "".into(),
-            detail: String::new(),
-            timestamp: 0,
-        };
-        assert!(m.add_event(bad).is_err());
-        let good = Event {
-            id: "e1".into(),
-            subject: "boot".into(),
-            detail: String::new(),
-            timestamp: 1,
-        };
-        m.add_event(good).unwrap();
-        assert_eq!(m.event_count(), 1);
+    fn test_parse_bool_local() {
+        assert_eq!(parse_bool("true"), Some(true));
+        assert_eq!(parse_bool("false"), Some(false));
+        assert_eq!(parse_bool("x"), None);
     }
 }
