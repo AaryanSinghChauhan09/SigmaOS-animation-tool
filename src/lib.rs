@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 //! SigmaOS-animation-tool: real desktop animation settings.
 //!
 //! Reads/writes animation-related gsettings keys (GNOME

@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 //! SigmaOS-animation-tool CLI.
 //!
 //!   anim-tool list                 Show animation settings + reduced-motion
