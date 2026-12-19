@@ -1,6 +1,6 @@
 ---
 name: sigmaos-animation-tool-maintenance
-description: Maintain SigmaOS-animation-tool (system): Animation tool component for SigmaOS
+description: "Maintain SigmaOS-animation-tool (system): Animation tool component for SigmaOS"
 ---
 
 # SigmaOS-animation-tool Maintenance & Parity Skill
