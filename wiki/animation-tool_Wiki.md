@@ -1,6 +1,6 @@
 # SigmaOS-animation-tool Component Wiki
 
-Animation tool component for SigmaOS
+real desktop animation settings
 
 ## Overview
 
