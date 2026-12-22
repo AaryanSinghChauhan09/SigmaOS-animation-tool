@@ -1,6 +1,6 @@
 # SigmaOS-animation-tool
 
-- **Description:** Animation tool component for SigmaOS
+- **Description:** real desktop animation settings
 - **Language:** rust · **Maturity:** Implemented
 - **Implementation:** Rust crate — 2 source file(s), ~344 non-empty LOC
 - **Tests:** `tests/` present

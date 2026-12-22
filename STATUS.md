@@ -4,7 +4,7 @@
 
 ## 1. Current Working Status
 
-- **Description:** Animation tool component for SigmaOS
+- **Description:** real desktop animation settings
 - **Working State:** **Implemented & Tested**
 - **Component Metadata:** Name `SigmaOS-animation-tool` · Version `0.1.0` · Kind `common_lib` · Category `Developer Tools`
 - **Declared Maturity:** `Implemented` | **Active Registry (`COMPONENTS-ACTIVE.toml`):** No
