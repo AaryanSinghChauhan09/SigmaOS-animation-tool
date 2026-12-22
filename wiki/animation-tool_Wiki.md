@@ -6,7 +6,7 @@ real desktop animation settings
 
 SigmaOS-animation-tool is a SigmaOS component. **Language:** rust · **Tier:** 2 · **Stability:** beta
 
-**Provides:** `component`
+**Provides:** `sigmaos-animation-tool`
 
 **Depends on:** `SigmaOS-system`
 
